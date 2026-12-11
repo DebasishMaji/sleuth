@@ -60,7 +60,7 @@ def html_to_text(page_html: str) -> tuple[str, str]:
     return parser.title.strip(), text.strip()
 
 
-def fetch_page(url: str, timeout: int = 20, max_chars: int = 6000) -> Page | None:
+def fetch_page(url: str, timeout: int = 20, max_chars: int = 60_000) -> Page | None:
     request = urllib.request.Request(url, headers={"User-Agent": _UA})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:
@@ -68,10 +68,11 @@ def fetch_page(url: str, timeout: int = 20, max_chars: int = 6000) -> Page | Non
             if "html" not in content_type and "text" not in content_type:
                 return None
             raw = resp.read(2_000_000).decode("utf-8", "ignore")
+            final_url = resp.geturl()
     except Exception:
         return None
 
     title, text = html_to_text(raw)
     if len(text) < 200:
         return None
-    return Page(url=url, title=title or url, text=text[:max_chars])
+    return Page(url=final_url, title=title or final_url, text=text[:max_chars])

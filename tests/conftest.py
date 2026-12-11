@@ -1,6 +1,8 @@
 """Shared fakes so the whole suite runs offline."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from sleuth.config import Settings
@@ -47,3 +49,7 @@ def make_hit(url="https://example.com/a", title="A page", snippet="snippet"):
 
 def make_page(url="https://example.com/a", title="A page", text="Useful facts about the topic."):
     return Page(url=url, title=title, text=text)
+
+
+def extraction(notes="The source describes the topic.", quote="Relevant content about the topic."):
+    return json.dumps({"notes": notes, "quotes": [quote] if quote else []})
