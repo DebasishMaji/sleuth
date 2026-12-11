@@ -30,7 +30,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("question", nargs="*", help="the research question")
     parser.add_argument("--depth", type=int, default=2, help="rounds of search and reflection (default 2)")
     parser.add_argument("--breadth", type=int, default=4, help="queries per round (default 4)")
-    parser.add_argument("--max-sources", type=int, default=8, help="cap on cited sources (default 8)")
+    parser.add_argument("--max-sources", type=int, default=8, help="cap on evidence sources (default 8)")
+    parser.add_argument(
+        "--strict-citations", action="store_true",
+        help="exit with status 3 if no grounded sources or citation checks remain unresolved",
+    )
     parser.add_argument("--provider", help="openai, groq, openrouter, together, ollama")
     parser.add_argument("--model", help="override the model name")
     parser.add_argument("-o", "--output", help="write the report to this file instead of stdout")
@@ -78,15 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
     if args.json:
-        rendered = json.dumps(
-            {
-                "question": report.question,
-                "report": report.body,
-                "sources": [{"number": s.number, "title": s.title, "url": s.url} for s in report.sources],
-                "generated_at": report.generated_at,
-            },
-            indent=2,
-        )
+        rendered = json.dumps(report.to_dict(), indent=2)
     else:
         rendered = report.to_markdown()
 
@@ -98,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.quiet:
             console.stream.write("\n")
         print(rendered)
-    return 0
+    return 3 if args.strict_citations and report.status != "complete" else 0
 
 
 def _prompt_question() -> str:

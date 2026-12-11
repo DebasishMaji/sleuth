@@ -25,7 +25,8 @@ pytest -q
 ```bash
 python -m compileall sleuth
 pytest -q
-ruff check .        # optional, but nice to keep clean
+ruff check .
+python -m examples.evaluate_research
 ```
 
 ## Where things live
@@ -35,8 +36,16 @@ ruff check .        # optional, but nice to keep clean
 - `sleuth/search.py` — search backends (DuckDuckGo, Tavily, Serper)
 - `sleuth/fetch.py` — URL fetching and HTML-to-text
 - `sleuth/agent.py` — the research loop
+- `sleuth/evidence.py` — bounded passage selection and source-anchored quotation matching
 - `sleuth/report.py` — the report structure and Markdown rendering
 - `sleuth/cli.py` — the command line
+- `examples/evaluate_research.py` — reproducible scripted offline evidence contracts
+
+Evidence and citation checks must remain inspectable and must not be presented as
+semantic entailment, factuality, source credibility, or external benchmark scores.
+Keep the semantic negative control in the offline evaluator: it deliberately
+demonstrates that a valid source ID and exact quotation can accompany a false answer.
+See [the methodology](docs/evidence-first-research.md) for the output and budget contracts.
 
 Small, focused PRs are easier to review than large ones. If you're planning something big,
 open an issue first so we can agree on the shape of it.
