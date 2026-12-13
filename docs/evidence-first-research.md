@@ -73,8 +73,13 @@ does not save the full document. The digest is not a signature, proof of provide
 authenticity, or proof that a document has not changed since retrieval.
 
 Diagnostics record error classes, not raw provider exception bodies, to avoid
-copying potentially sensitive error responses. Empty search results and fetchers
-that return `None` cannot reveal the underlying provider error. Logical model
+copying potentially sensitive error responses. The built-in search backends
+propagate transport errors to the agent, which records a per-query failure and
+continues other queries. Valid empty search responses still return no hits
+without a failure. Callers using `web_search` directly must handle exceptions.
+An empty response cannot identify a provider-side failure that arrived as a
+successful response, and fetchers returning `None` cannot reveal their underlying
+error. Logical model
 calls include failed calls and the optional repair, but not HTTP retries hidden
 inside the chat client. These are not token-usage, cost, or wall-clock guarantees.
 

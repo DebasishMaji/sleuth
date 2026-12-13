@@ -21,6 +21,7 @@ class Hit:
 
 
 def web_search(query: str, k: int, settings: Settings) -> list[Hit]:
+    """Return search hits; propagate backend errors for the agent to record per query."""
     backend = settings.search_backend
     if backend == "tavily":
         return _tavily(query, k)
@@ -37,10 +38,7 @@ def _get(url: str, data: bytes | None = None, headers: dict | None = None, timeo
 
 def _duckduckgo(query: str, k: int) -> list[Hit]:
     body = urllib.parse.urlencode({"q": query}).encode()
-    try:
-        page = _get("https://html.duckduckgo.com/html/", data=body)
-    except Exception:
-        return []
+    page = _get("https://html.duckduckgo.com/html/", data=body)
     return _parse_ddg(page)[:k]
 
 
@@ -74,14 +72,11 @@ def _tavily(query: str, k: int) -> list[Hit]:
     payload = json.dumps(
         {"api_key": os.environ["TAVILY_API_KEY"], "query": query, "max_results": k}
     ).encode()
-    try:
-        raw = _get(
-            "https://api.tavily.com/search",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-        )
-    except Exception:
-        return []
+    raw = _get(
+        "https://api.tavily.com/search",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
     results = json.loads(raw).get("results", [])
     return [Hit(r.get("title", ""), r.get("url", ""), r.get("content", "")) for r in results[:k]]
 
@@ -91,9 +86,6 @@ def _serper(query: str, k: int) -> list[Hit]:
 
     payload = json.dumps({"q": query, "num": k}).encode()
     headers = {"X-API-KEY": os.environ["SERPER_API_KEY"], "Content-Type": "application/json"}
-    try:
-        raw = _get("https://google.serper.dev/search", data=payload, headers=headers)
-    except Exception:
-        return []
+    raw = _get("https://google.serper.dev/search", data=payload, headers=headers)
     results = json.loads(raw).get("organic", [])
     return [Hit(r.get("title", ""), r.get("link", ""), r.get("snippet", "")) for r in results[:k]]
