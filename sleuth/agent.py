@@ -1,14 +1,19 @@
 """The research loop: plan, gather, reflect, and synthesize a cited report."""
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from . import prompts
 from .config import Settings
+from .evidence import ExtractedEvidence, Passage, Quote, ground_extraction, select_passages
 from .fetch import Page, fetch_page
 from .llm import LLM
-from .report import Report, Source
+from .report import Diagnostics, Failure, Report, Source, audit_citations
 from .search import Hit, web_search
 
 
@@ -18,11 +23,48 @@ class Finding:
     title: str
     url: str
     notes: str
+    quotes: list[Quote] = field(default_factory=list)
+    content_sha256: str = ""
+    retrieved_at: str = ""
+    passages: list[Passage] = field(default_factory=list)
 
 
 # Injectable seams so tests can run fully offline.
 SearchFn = Callable[[str, int, Settings], list[Hit]]
 FetchFn = Callable[[str], "Page | None"]
+
+
+def _url_key(url: str) -> str:
+    try:
+        parsed = urlsplit(url.strip())
+        if (
+            parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username or parsed.password
+        ):
+            return ""
+        netloc = parsed.netloc.lower()
+        if (parsed.scheme, parsed.port) in {("http", 80), ("https", 443)}:
+            netloc = netloc.rsplit(":", 1)[0]
+        return parsed._replace(netloc=netloc, fragment="").geturl()
+    except ValueError:
+        return ""
+
+
+def _clean_queries(values: object, tried: list[str], limit: int) -> list[str]:
+    if not isinstance(values, list):
+        return []
+    seen = {query.casefold() for query in tried}
+    result = []
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        query = " ".join(value.split())
+        if query and query.casefold() not in seen:
+            result.append(query)
+            seen.add(query.casefold())
+        if len(result) == limit:
+            break
+    return result
 
 
 class ResearchAgent:
@@ -48,107 +90,192 @@ class ResearchAgent:
         self.fetch_fn = fetch_fn or (lambda url: fetch_page(url, timeout=settings.timeout))
 
     def run(self, question: str) -> Report:
+        question = question.strip()
+        if not question:
+            raise ValueError("the research question must not be empty")
         findings: list[Finding] = []
         seen_urls: set[str] = set()
-        tried_queries: list[str] = []
+        diagnostics = Diagnostics(
+            provider=self.settings.provider, model=self.settings.model,
+            search_backend=self.settings.search_backend,
+            depth_limit=self.depth, breadth_limit=self.breadth, source_limit=self.max_sources,
+        )
 
-        queries = self._plan(question)
+        queries = self._plan(question, diagnostics)
         for round_index in range(self.depth):
             if not queries:
+                diagnostics.stop_reason = "no_new_queries"
                 break
+            diagnostics.rounds += 1
             self._emit("round", f"Round {round_index + 1}: {len(queries)} queries")
             for query in queries:
                 if len(findings) >= self.max_sources:
                     break
-                tried_queries.append(query)
-                self._gather(question, query, findings, seen_urls)
+                diagnostics.queries.append(query)
+                self._gather(question, query, findings, seen_urls, diagnostics)
 
-            if len(findings) >= self.max_sources or round_index == self.depth - 1:
+            if len(findings) >= self.max_sources:
+                diagnostics.stop_reason = "source_limit"
                 break
-            queries = self._follow_up(question, findings, tried_queries)
+            if round_index == self.depth - 1:
+                diagnostics.stop_reason = "depth_limit"
+                break
+            queries = self._follow_up(question, findings, diagnostics)
 
-        return self._synthesize(question, findings)
+        return self._synthesize(question, findings, diagnostics)
 
-    def _plan(self, question: str) -> list[str]:
+    def _plan(self, question: str, diagnostics: Diagnostics) -> list[str]:
         self._emit("plan", "Planning search queries")
         prompt = prompts.PLANNER.format(question=question, breadth=self.breadth)
         try:
-            queries = self.llm.chat_json([{"role": "user", "content": prompt}])
-        except Exception:
+            queries = self._chat_json(prompt, diagnostics)
+        except Exception as exc:
+            self._failure(diagnostics, "plan", question, type(exc).__name__)
             queries = []
-        cleaned = [str(q).strip() for q in queries if str(q).strip()] if isinstance(queries, list) else []
-        return cleaned[: self.breadth] or [question]
+        return _clean_queries(queries, [], self.breadth) or [question]
 
-    def _gather(self, question: str, query: str, findings: list[Finding], seen_urls: set[str]) -> None:
+    def _gather(
+        self, question: str, query: str, findings: list[Finding],
+        seen_urls: set[str], diagnostics: Diagnostics,
+    ) -> None:
         self._emit("search", query)
-        hits = self.search_fn(query, self.breadth, self.settings)
-        for hit in hits:
+        try:
+            hits = self.search_fn(query, self.breadth, self.settings)
+        except Exception as exc:
+            self._failure(diagnostics, "search", query, type(exc).__name__)
+            return
+        for hit in hits[:self.breadth]:
             if len(findings) >= self.max_sources:
                 return
-            if not hit.url or hit.url in seen_urls:
+            key = _url_key(hit.url)
+            if not key:
+                self._failure(diagnostics, "fetch", hit.url, "InvalidURL")
                 continue
-            seen_urls.add(hit.url)
-            page = self.fetch_fn(hit.url)
+            if key in seen_urls:
+                diagnostics.duplicate_urls += 1
+                continue
+            seen_urls.add(key)
+            try:
+                page = self.fetch_fn(hit.url)
+            except Exception as exc:
+                self._failure(diagnostics, "fetch", hit.url, type(exc).__name__)
+                continue
             if page is None:
+                self._failure(diagnostics, "fetch", hit.url, "PageUnavailable")
                 continue
+            page_key = _url_key(page.url)
+            if not page_key:
+                self._failure(diagnostics, "fetch", hit.url, "InvalidSourceURL")
+                continue
+            if page_key != key and page_key in seen_urls:
+                diagnostics.duplicate_urls += 1
+                continue
+            seen_urls.add(page_key)
+            diagnostics.pages_read += 1
+            retrieved_at = datetime.now(timezone.utc).isoformat()
             self._emit("read", page.title or hit.url)
-            notes = self._extract(question, page)
-            if notes:
+            evidence = self._extract(question, query, page, diagnostics)
+            if evidence is not None:
                 number = len(findings) + 1
-                findings.append(Finding(number, page.title or hit.title, page.url, notes))
+                findings.append(Finding(
+                    number, page.title or hit.title, page.url, evidence.notes, evidence.quotes,
+                    hashlib.sha256(page.text.encode("utf-8")).hexdigest(), retrieved_at, evidence.passages,
+                ))
 
-    def _extract(self, question: str, page: Page) -> str:
+    def _extract(
+        self, question: str, query: str, page: Page, diagnostics: Diagnostics,
+    ) -> ExtractedEvidence | None:
+        passages = select_passages(page.text, f"{question} {query}")
         prompt = prompts.EXTRACT.format(
-            question=question, title=page.title, url=page.url, content=page.text
+            question=question,
+            source=json.dumps({
+                "title": page.title, "url": page.url,
+                "passages": [asdict(passage) for passage in passages],
+            }, ensure_ascii=False),
         )
         try:
-            notes = self.llm.chat([{"role": "user", "content": prompt}])
-        except Exception:
-            return ""
-        notes = notes.strip()
-        if not notes or notes.upper().startswith("NONE"):
-            return ""
-        return notes
+            payload = self._chat_json(prompt, diagnostics)
+        except Exception as exc:
+            self._failure(diagnostics, "extract", page.url, type(exc).__name__)
+            return None
+        evidence = ground_extraction(payload, passages)
+        if evidence is None:
+            self._failure(diagnostics, "extract", page.url, "NoGroundedEvidence")
+        return evidence
 
-    def _follow_up(self, question: str, findings: list[Finding], tried: list[str]) -> list[str]:
+    def _follow_up(self, question: str, findings: list[Finding], diagnostics: Diagnostics) -> list[str]:
         self._emit("reflect", "Looking for gaps")
         prompt = prompts.FOLLOW_UP.format(
             question=question,
             breadth=self.breadth,
-            notes=self._notes_blob(findings),
-            tried="\n".join(f"- {q}" for q in tried),
+            notes=self._findings_blob(findings),
+            tried=json.dumps(diagnostics.queries),
         )
         try:
-            queries = self.llm.chat_json([{"role": "user", "content": prompt}])
-        except Exception:
+            queries = self._chat_json(prompt, diagnostics)
+        except Exception as exc:
+            self._failure(diagnostics, "reflect", question, type(exc).__name__)
             return []
-        if not isinstance(queries, list):
-            return []
-        fresh = [str(q).strip() for q in queries if str(q).strip() and str(q).strip() not in tried]
-        return fresh[: self.breadth]
+        return _clean_queries(queries, diagnostics.queries, self.breadth)
 
-    def _synthesize(self, question: str, findings: list[Finding]) -> Report:
+    def _synthesize(self, question: str, findings: list[Finding], diagnostics: Diagnostics) -> Report:
         self._emit("write", "Writing report")
         if not findings:
             body = (
                 "No usable sources were found for this question. Try rephrasing it, "
                 "widening the search with a larger --breadth, or checking your network connection."
             )
-            return Report(question=question, body=body, sources=[])
+            return Report(question=question, body=body, status="no_sources", diagnostics=diagnostics)
 
         prompt = prompts.SYNTHESIZE.format(question=question, findings=self._findings_blob(findings))
-        body = self.llm.chat([{"role": "user", "content": prompt}], max_tokens=self.settings.max_tokens)
-        sources = [Source(f.number, f.title, f.url) for f in findings]
-        return Report(question=question, body=body, sources=sources)
-
-    def _notes_blob(self, findings: list[Finding]) -> str:
-        return "\n\n".join(f"- {f.notes}" for f in findings)
+        diagnostics.llm_calls += 1
+        body = self.llm.chat(self._messages(prompt), max_tokens=self.settings.max_tokens)
+        sources = [
+            Source(f.number, f.title, f.url, f.quotes, f.content_sha256, f.retrieved_at, f.passages, f.notes)
+            for f in findings
+        ]
+        audit = audit_citations(body, sources)
+        if not audit.passed:
+            self._emit("verify", "Repairing unresolved citation identifiers or paragraph coverage")
+            repair = prompts.REPAIR.format(
+                question=question, audit=json.dumps(asdict(audit)),
+                findings=self._findings_blob(findings), draft=json.dumps(body),
+            )
+            diagnostics.citation_repair_attempts = 1
+            diagnostics.llm_calls += 1
+            try:
+                candidate = self.llm.chat(self._messages(repair), max_tokens=self.settings.max_tokens)
+                candidate_audit = audit_citations(candidate, sources)
+                if candidate_audit.passed:
+                    body, audit = candidate, candidate_audit
+                else:
+                    self._failure(diagnostics, "repair", question, "UnresolvedCitations")
+            except Exception as exc:
+                self._failure(diagnostics, "repair", question, type(exc).__name__)
+        status = "complete" if audit.passed else "citation_issues"
+        return Report(
+            question, body, sources, status=status, citation_audit=audit, diagnostics=diagnostics,
+        )
 
     def _findings_blob(self, findings: list[Finding]) -> str:
-        blocks = []
-        for f in findings:
-            blocks.append(f"[{f.number}] {f.title} ({f.url})\n{f.notes}")
-        return "\n\n".join(blocks)
+        return json.dumps([
+            {
+                "number": finding.number, "title": finding.title, "url": finding.url,
+                "notes": finding.notes, "quotes": [asdict(quote) for quote in finding.quotes],
+            }
+            for finding in findings
+        ], ensure_ascii=False)
+
+    def _messages(self, prompt: str) -> list[dict[str, str]]:
+        return [{"role": "system", "content": prompts.SYSTEM}, {"role": "user", "content": prompt}]
+
+    def _chat_json(self, prompt: str, diagnostics: Diagnostics) -> object:
+        diagnostics.llm_calls += 1
+        return self.llm.chat_json(self._messages(prompt))
+
+    def _failure(self, diagnostics: Diagnostics, stage: str, target: str, error_type: str) -> None:
+        diagnostics.failures.append(Failure(stage, target, error_type))
+        self._emit("warning", f"{stage}: {error_type}")
 
     def _emit(self, kind: str, message: str) -> None:
         self.on_event(kind, message)

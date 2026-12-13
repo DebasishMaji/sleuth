@@ -4,6 +4,11 @@ Sleuth is a small autonomous research agent. You give it a question; it plans a 
 searches, reads the pages it finds, takes notes, chases down the gaps, and hands back a
 Markdown report with numbered citations.
 
+Its evidence-first pipeline retains source quotations and passage snapshots,
+checks quotation spans and citation identifiers, attempts one bounded citation
+repair, and exposes unresolved results instead of silently treating them as verified.
+These checks do **not** prove that an answer is true or that a citation supports a claim.
+
 It is written in pure Python with **no third-party dependencies** and works with any
 OpenAI-compatible model — hosted or local. Web search runs on DuckDuckGo out of the box,
 so there is nothing to sign up for and nothing to pay.
@@ -68,6 +73,8 @@ ollama pull llama3.1
 sleuth --provider ollama "explain consistent hashing with tradeoffs"
 ```
 
+The model can run locally; web search and fetching source pages still use the network.
+
 You can also copy `.env.example` to `.env` and Sleuth will read it automatically.
 
 ## Providers
@@ -106,18 +113,24 @@ question
    |
    v
  gather (per query)
-   search -> fetch pages -> extract only the relevant notes
+   search -> fetch pages -> select passages -> notes + matched quotations
    |
    v
  reflect --------> what's still missing? -> new queries
    |               (repeat up to --depth rounds)
    v
- synthesize -----> one cited Markdown report
+ synthesize -----> citation audit -> at most one repair -> auditable report
 ```
 
-Every note keeps its source, and the final report is told to cite with `[n]` and never
-invent a reference. Pages that turn out to be irrelevant are dropped before they reach the
-writer.
+Every accepted source has at least one quotation matched to a model-visible passage,
+with original text offsets, retrieval time, and a retained-text digest. Sources without
+usable quotations are dropped. Search failures do not discard other queries; repeated
+queries and fragment-equivalent URLs are deduplicated.
+
+The final report exposes unknown reference IDs, unsupported citation syntax, and uncited
+prose paragraphs. Use `--strict-citations` to return exit status 3 when those checks
+remain unresolved or no grounded sources were found. Output is still written for inspection.
+See [the methodology, research foundations, and limitations](docs/evidence-first-research.md).
 
 ## Options
 
@@ -126,7 +139,8 @@ sleuth [question] [options]
 
   --depth N          rounds of search and reflection (default 2)
   --breadth N        queries per round (default 4)
-  --max-sources N    cap on cited sources (default 8)
+  --max-sources N    cap on evidence sources (default 8)
+  --strict-citations exit 3 for unresolved citation checks or no grounded sources
   --provider NAME    openai, groq, openrouter, together, ollama
   --model NAME       override the model
   -o, --output FILE  write the report to a file
@@ -145,7 +159,21 @@ sleuth --depth 3 --breadth 6 -o rag.md \
 ## A sample report
 
 See [`examples/retrieval-augmented-generation.md`](examples/retrieval-augmented-generation.md)
-for what the output looks like, sources and all.
+for an earlier-format example. Current runs also include quotation evidence and audit results.
+
+## Offline evidence evaluation
+
+From the source checkout, without API keys or network access:
+
+```bash
+python -m examples.evaluate_research
+```
+
+Eight deterministic contracts exercise grounded quotations, late-page evidence, invented
+excerpt rejection, successful/failed citation repair, partial search failure, and multi-hop
+follow-up. An intentionally false answer with a real quotation and valid source ID
+demonstrates why mechanical citation checks are not a truth oracle. This is not a live-model,
+ALCE, FRAMES, or state-of-the-art quality benchmark. CI also runs the offline test suite and lint.
 
 ## Use it as a library
 
@@ -157,6 +185,7 @@ settings = load_settings(provider="groq")
 agent = ResearchAgent(LLM(settings), settings, depth=2, breadth=4)
 report = agent.run("what is speculative decoding?")
 print(report.to_markdown())
+print(report.to_dict()["citation_audit"])  # Mechanical checks, not semantic entailment.
 ```
 
 ## Roadmap
